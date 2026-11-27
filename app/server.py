@@ -49,8 +49,16 @@ class OrderStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.state = _new_state()
+        # 账面版本号：任何写操作（含重置、拒单记日志）都使其严格 +1。
+        # 试算不写状态，不递增。客户端据此丢弃迟到的旧快照，避免账面回退。
+        self.revision = 0
 
     # ---- 通用工具 -------------------------------------------------------
+    def _bump(self) -> int:
+        """登记一次账面变更，返回新的版本号（须在持锁时调用）。"""
+        self.revision += 1
+        return self.revision
+
     def _log(self, text: str) -> None:
         self.state["logs"].append(text)
         if len(self.state["logs"]) > MAX_LOG_ENTRIES:
@@ -92,6 +100,7 @@ class OrderStore:
             calc = self._recalc()
             cash = self.state["cash"]
             return {
+                "revision": self.revision,
                 "cash": cash,
                 "near_position": self.state["near_position"],
                 "far_position": self.state["far_position"],
@@ -157,6 +166,7 @@ class OrderStore:
             self.state["cash"] = cash
             self.state["near_position"] = near
             self.state["far_position"] = far
+            self._bump()
             self._log(
                 f"初始化：资金 {cash} 元，近月净持仓 {near:+d} 手，"
                 f"远月净持仓 {far:+d} 手"
@@ -210,6 +220,8 @@ class OrderStore:
 
             calc = self._recalc(extra_orders=[candidate])
             trial_result = {
+                # 试算依据的账面版本号；试算本身不写状态、不递增版本
+                "revision": self.revision,
                 "accepted": calc["max_margin"] <= self.state["cash"],
                 "cash": self.state["cash"],
                 "projected_max_margin": calc["max_margin"],
@@ -246,7 +258,9 @@ class OrderStore:
                 return {"trial": trial_result}
 
             if not trial_result["accepted"]:
-                # 拒单：原持仓和挂单照旧
+                # 拒单：原持仓和挂单照旧，但写入了拒单日志，仍推进版本号，
+                # 让迟到的、基于更早账面的响应在客户端被判为过期
+                self._bump()
                 self._log(
                     f"拒单：{candidate['legs_text']} {lots} 手，"
                     f"试算上限 {calc['max_margin']} 元 > 资金 "
@@ -255,13 +269,14 @@ class OrderStore:
                 raise ApiError(
                     "试挂超出资金，拒单（原持仓和挂单保持不变）",
                     422,
-                    extra={"trial": trial_result},
+                    extra={"trial": trial_result, "revision": self.revision},
                 )
 
             self.state["order_seq"] += 1
             candidate["id"] = uuid.uuid4().hex[:8]
             candidate["seq"] = self.state["order_seq"]
             self.state["orders"].append(candidate)
+            self._bump()
             self._log(
                 f"挂单 #{candidate['seq']}：{candidate['legs_text']} {lots} 手"
             )
@@ -286,6 +301,7 @@ class OrderStore:
             order["remaining"] -= qty
             if order["remaining"] == 0:
                 order["status"] = "filled"
+            self._bump()
 
             if order["kind"] == "spread":
                 leg_note = (
@@ -313,6 +329,7 @@ class OrderStore:
                 raise ApiError("该单没有可撤的未成交部分")
             order["remaining"] = 0
             order["status"] = "cancelled"
+            self._bump()
             self._log(
                 f"撤单 #{order['seq']}：撤销未成交 {cancelled} 手"
                 f"（已成交 {order['filled']} 手保留）"

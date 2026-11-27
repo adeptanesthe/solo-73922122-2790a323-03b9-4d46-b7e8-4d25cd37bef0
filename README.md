@@ -18,6 +18,22 @@
 | 登记成交 | 同步更新两月净持仓与单据已成交/剩余手数，全部成交后状态置为“全部成交”，并重算上限 |
 | 撤单 | 只撤未成交部分（已成交部分保留），状态置为“已撤销”，并重算上限 |
 | 纯试算接口 | `POST /api/orders/trial` 只返回试算结果，不写入任何状态 |
+| 账面版本号 | 每次写操作（重置/挂单/成交/撤单/拒单记日志）都使 `revision` 严格 +1；纯试算不递增。前端只接受更新的快照，迟到的旧响应无法把页面回退到旧账面 |
+
+### 连续操作与响应乱序（防账面回退）
+
+同一页面上可连续提交挂单、报成交、撤余单与重置，请求**不做前端串行化**。HTTP 响应
+可能不按发送顺序返回（例如“报成交”后立刻“重置”，重置先显示、成交响应迟到）。
+为避免迟到的旧快照覆盖已显示的新账面：
+
+- 服务端在锁内为每次账面变更分配单调递增的 `revision`，所有快照（含 422 拒单响应）
+  都带该字段；试算结果另带其所依据的 `revision`。
+- 前端 `app/static/book-sync.js` 的 `BookSync` 只采用 `revision` 严格更新的快照，
+  旧快照（含迟到响应与重复对账）一律丢弃。
+- 每个写请求登记在途计数；**所有在途写请求结束后自动再拉一次 `/api/state` 对账**，
+  因此请求全部结束后，持仓、余单与最高保证金必与服务端一致。
+- 试算弹窗按其依据的 `revision` 判定是否过期：账面推进后，已打开的旧试算会显示
+  “已过期”提示且不作为当前结果，用户可按新账面重新试算。
 
 ## 二、为什么只需枚举“每张单 0 手 / 全部成交”（2^N 个顶点）
 
@@ -62,7 +78,11 @@ python wsgi.py            # http://localhost:8000
 ### 自测
 
 ```bash
+# 后端：保证金引擎 + API（含 revision 并发顺序测试）
 python -m pytest tests/ -q
+
+# 前端：账面同步核心的乱序/过期单元测试（Node 内置 test runner，无需依赖）
+node --test tests/node/book-sync.test.js
 ```
 
 ## 四、HTTP 接口
@@ -70,7 +90,7 @@ python -m pytest tests/ -q
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/` | 演练页面 |
-| GET | `/api/state` | 当前完整状态（资金、持仓、当前/最高保证金、上限成交组合、单据、日志） |
+| GET | `/api/state` | 当前完整状态（含 `revision`、资金、持仓、当前/最高保证金、上限成交组合、单据、日志） |
 | POST | `/api/setup` | 重置演练：`{cash, near_position, far_position}` |
 | POST | `/api/orders` | 挂单：`{kind: single|spread, leg: near|far（单腿必填）, direction: buy|sell, lots}` |
 | POST | `/api/orders/trial` | 纯试算，不入账，返回同结构的试算结果 |
@@ -97,11 +117,13 @@ python -m pytest tests/ -q
 ```
 app/
   margin.py            # 保证金公式、配对、顶点枚举/暴力枚举（纯函数）
-  server.py            # Flask 路由、内存状态与业务校验（线程锁）
+  server.py            # Flask 路由、内存状态、账面版本号 revision 与业务校验（线程锁）
   templates/index.html # 单页界面
-  static/app.js        # 前端交互（挂单/成交/撤单/试算弹窗/渲染）
+  static/book-sync.js  # 账面同步核心（无 DOM，按 revision 去旧、试算过期、对账回调）
+  static/app.js        # 前端交互（挂单/成交/撤单/试算弹窗/渲染，账面更新统一走 BookSync）
   static/styles.css
-tests/                 # pytest：引擎公式、300 组随机交叉验证、API 全流程
+tests/                 # pytest：引擎公式、300 组随机交叉验证、API 全流程、revision 并发
+tests/node/            # node:test：BookSync 乱序去旧与试算过期单元测试
 Dockerfile, docker-compose.yml, wsgi.py, requirements.txt
 ```
 

@@ -6,6 +6,20 @@ const $ = (sel) => document.querySelector(sel);
 let state = null;
 let messageTimer = null;
 
+// 账面同步器：只接受更新的 revision，丢弃迟到的旧快照；写请求全部结束后对账。
+const book = new BookSync(
+  (snapshot) => {
+    state = snapshot;
+    render();
+    markStaleTrialIfNeeded();
+  },
+  () => {
+    // 所有在途写请求都结束：再拉一次服务端账面兜底对账，
+    // 保证持仓、余单、最高保证金最终与服务端完全一致（旧 revision 会被丢弃）。
+    reconcile();
+  }
+);
+
 async function api(url, options = {}) {
   const resp = await fetch(url, {
     headers: { "Content-Type": "application/json" },
@@ -18,6 +32,31 @@ async function api(url, options = {}) {
     throw err;
   }
   return data;
+}
+
+/**
+ * 发送一个会改动账面的请求（挂单/成交/撤单/重置）。
+ * 连续点击不会被串行化：每个请求各自登记在途计数；响应乱序返回时，
+ * 只有 revision 更大的快照会被采用，旧响应无法回退已显示的新账面。
+ */
+async function mutate(url, body) {
+  book.beginMutation();
+  try {
+    const data = await api(url, { method: "POST", body: JSON.stringify(body) });
+    return data;
+  } finally {
+    book.endMutation();
+  }
+}
+
+/** 请求全部结束后的对账拉取：只读，不计入在途写请求，避免递归。 */
+async function reconcile() {
+  try {
+    const snap = await api("/api/state");
+    book.applySnapshot(snap, { stale: true });
+  } catch (err) {
+    showMessage(err.message);
+  }
 }
 
 function showMessage(text, kind = "error") {
@@ -125,6 +164,9 @@ function render() {
     li.textContent = line;
     logList.appendChild(li);
   }
+
+  // 账面已重渲染：若试算弹窗开着，按 revision 判定是否过期
+  markStaleTrialIfNeeded();
 }
 
 function orderPreview() {
@@ -153,12 +195,7 @@ function readOrderForm() {
   };
 }
 
-async function refresh() {
-  state = await api("/api/state");
-  render();
-}
-
-// 期初设置
+// 期初设置（重置演练）
 $("#setup-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const payload = {
@@ -167,9 +204,9 @@ $("#setup-form").addEventListener("submit", async (ev) => {
     far_position: Number($("#setup-far").value),
   };
   try {
-    state = await api("/api/setup", { method: "POST", body: JSON.stringify(payload) });
-    render();
-    showMessage("已按新参数重置演练。", "success");
+    const snap = await mutate("/api/setup", payload);
+    const applied = book.applySnapshot(snap);
+    if (applied) showMessage("已按新参数重置演练。", "success");
   } catch (err) {
     showMessage(err.message);
   }
@@ -185,25 +222,25 @@ $("#order-form").addEventListener("submit", async (ev) => {
   if (ev.submitter && ev.submitter.id === "btn-trial") return;
   ev.preventDefault();
   try {
-    const data = await api("/api/orders", {
-      method: "POST",
-      body: JSON.stringify(readOrderForm()),
-    });
-    state = data.snapshot;
-    render();
+    const data = await mutate("/api/orders", readOrderForm());
+    book.applySnapshot(data.snapshot);
     showMessage("挂单成功，已按新挂单重算上限。", "success");
   } catch (err) {
     if (err.payload && err.payload.trial) {
+      // 拒单（HTTP 422）：原持仓/挂单不变，但服务端已记拒单日志并推进 revision。
+      // 只登记版本号（让旧试算判过期），不用局部对象渲染，完整账面留给对账 GET。
       showTrialModal(err.payload.trial, /*rejected=*/ true, err.message);
       showMessage(err.message, "error");
+      book.noteRevision(err.payload.revision);
     } else {
       showMessage(err.message);
     }
-    refresh(); // 拒单后原状态不变，拉回确认
+    // 不再盲目 refresh()：写请求全部结束后 BookSync 会触发对账拉取，
+    // 避免这里的 GET 与其他在途响应乱序互相覆盖。
   }
 });
 
-// 仅试算
+// 仅试算（只读请求，不计入在途写请求）
 $("#btn-trial").addEventListener("click", async () => {
   try {
     const data = await api("/api/orders/trial", {
@@ -217,6 +254,14 @@ $("#btn-trial").addEventListener("click", async () => {
 });
 
 function showTrialModal(trial, rejected, errorText) {
+  // 登记试算所依据的账面版本，供后续判过期
+  book.setTrialRevision(trial.revision);
+  // 拒单弹窗本身已说明“原持仓/挂单不变”，无需再叠加过期条；
+  // 过期标记仅用于纯试算弹窗（账面在试算之后又发生了变更）
+  const staleBanner = rejected ? "" : `
+    <div class="trial-stale-banner hidden" id="trial-stale-banner">
+      ⚠ 该试算基于更早的账面，账面之后已发生变更，结果已过期；请按当前账面重新试算。
+    </div>`;
   const head = rejected
     ? `<div class="trial-head reject">✗ ${errorText || "试挂超出资金，拒单"}（原持仓和挂单不变）</div>`
     : `<div class="trial-head accept">✓ 试算通过：该单挂出后上限仍不超过账户资金（未实际挂单）</div>`;
@@ -232,6 +277,7 @@ function showTrialModal(trial, rejected, errorText) {
     .join("");
   $("#trial-body").innerHTML = `
     ${head}
+    ${staleBanner}
     <dl class="kv">
       <dt>账户资金</dt><dd>${fmt(trial.cash)} 元</dd>
       <dt>试算最高保证金</dt><dd class="${trial.accepted ? "" : "over-limit"}">${fmt(trial.projected_max_margin)} 元</dd>
@@ -246,37 +292,53 @@ function showTrialModal(trial, rejected, errorText) {
       <tbody>${rows || '<tr><td colspan="4" class="hint">该组合下没有单据需要成交。</td></tr>'}</tbody>
     </table>`;
   $("#trial-modal").classList.remove("hidden");
+  markStaleTrialIfNeeded();
 }
-$("#trial-close").addEventListener("click", () => $("#trial-modal").classList.add("hidden"));
+
+/** 试算弹窗打开且账面已超过试算版本时，显示过期标记。 */
+function markStaleTrialIfNeeded() {
+  const modal = $("#trial-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  const banner = $("#trial-stale-banner");
+  if (!banner) return;
+  banner.classList.toggle("hidden", !book.isTrialStale());
+}
+
+function closeTrialModal() {
+  $("#trial-modal").classList.add("hidden");
+  book.clearTrial();
+}
+
+$("#trial-close").addEventListener("click", closeTrialModal);
 $("#trial-modal").addEventListener("click", (ev) => {
-  if (ev.target.id === "trial-modal") $("#trial-modal").classList.add("hidden");
+  if (ev.target.id === "trial-modal") closeTrialModal();
 });
 
-// 成交 / 撤单（事件委托）
+// 撤余单（事件委托）
 $("#orders-tbody").addEventListener("click", async (ev) => {
   const btn = ev.target.closest("[data-action='cancel']");
   if (!btn) return;
   ev.preventDefault();
   try {
-    state = await api(`/api/orders/${btn.dataset.id}/cancel`, { method: "POST", body: "{}" });
-    render();
+    const snap = await mutate(`/api/orders/${btn.dataset.id}/cancel`, {});
+    book.applySnapshot(snap);
     showMessage("已撤销未成交部分，并重新计算上限。", "success");
   } catch (err) {
     showMessage(err.message);
   }
 });
 
+// 报成交（事件委托）
 $("#orders-tbody").addEventListener("submit", async (ev) => {
   const form = ev.target.closest("form[data-action='fill']");
   if (!form) return;
   ev.preventDefault();
   const input = form.querySelector("input[name='lots']");
   try {
-    state = await api(`/api/orders/${form.dataset.id}/fill`, {
-      method: "POST",
-      body: JSON.stringify({ lots: Number(input.value) }),
+    const snap = await mutate(`/api/orders/${form.dataset.id}/fill`, {
+      lots: Number(input.value),
     });
-    render();
+    book.applySnapshot(snap);
     showMessage("成交已登记，净持仓与剩余手数已更新，并重算上限。", "success");
   } catch (err) {
     showMessage(err.message);
@@ -286,11 +348,11 @@ $("#orders-tbody").addEventListener("submit", async (ev) => {
 async function init() {
   orderPreview();
   try {
-    state = await api("/api/state");
+    const snap = await api("/api/state");
+    book.applySnapshot(snap);
     $("#setup-cash").value = state.cash;
     $("#setup-near").value = state.near_position;
     $("#setup-far").value = state.far_position;
-    render();
   } catch (err) {
     showMessage(err.message);
   }

@@ -1,5 +1,7 @@
 """Flask API 端到端测试：挂单、拒单试算、成交、撤单、上限重算与约束。"""
 
+import threading
+
 import pytest
 
 from app import create_app
@@ -277,3 +279,101 @@ def test_full_workflow_invariant_margin_never_exceeds_cash_after_accept(client):
     snap = client.get("/api/state").get_json()
     assert snap["current_margin"] <= snap["cash"]
     assert snap["max_margin"] == snap["current_margin"]
+
+
+# ---- 账面版本号 revision：用于前端丢弃迟到的旧快照 ----------------------
+
+def test_snapshot_carries_revision_and_starts_at_zero(client):
+    data = client.get("/api/state").get_json()
+    assert data["revision"] == 0
+
+
+def test_every_mutation_bumps_revision_monotonically(client):
+    setup(client)
+    assert client.get("/api/state").get_json()["revision"] == 1  # 重置
+
+    placed = post(client, "/api/orders", {
+        "kind": "single", "leg": "near", "direction": "buy", "lots": 2,
+    }).get_json()
+    assert placed["snapshot"]["revision"] == 2  # 挂单
+    oid = placed["snapshot"]["orders"][0]["id"]
+
+    filled = post(client, f"/api/orders/{oid}/fill", {"lots": 1}).get_json()
+    assert filled["revision"] == 3  # 成交
+
+    cancelled = post(client, f"/api/orders/{oid}/cancel").get_json()
+    assert cancelled["revision"] == 4  # 撤单
+
+    # 再次重置，版本号继续单调递增（不归零），迟到的重置前响应无法覆盖新账面
+    again = setup(client, cash=500, near=0, far=0)
+    assert again["revision"] == 5
+
+
+def test_trial_does_not_bump_revision_but_reports_current(client):
+    setup(client)
+    before = client.get("/api/state").get_json()["revision"]
+    resp = post(client, "/api/orders/trial", {
+        "kind": "single", "leg": "near", "direction": "buy", "lots": 1,
+    }).get_json()
+    assert resp["trial"]["revision"] == before
+    assert client.get("/api/state").get_json()["revision"] == before
+
+
+def test_rejected_order_422_bumps_revision_and_carries_trial_revision(client):
+    setup(client, cash=300, near=0, far=0)
+    before = client.get("/api/state").get_json()["revision"]
+    resp = post(client, "/api/orders", {
+        "kind": "single", "leg": "near", "direction": "buy", "lots": 10,
+    })
+    assert resp.status_code == 422
+    body = resp.get_json()
+    # 拒单写了日志，顶层版本号推进；trial 反映的是拒单前的账面（旧版本），
+    # 前端据此把拒单试算弹窗标记为“基于旧账面”
+    assert body["revision"] == before + 1
+    assert body["trial"]["revision"] == before
+    assert client.get("/api/state").get_json()["revision"] == before + 1
+
+
+def test_concurrent_mutations_keep_revision_strictly_increasing(client):
+    """多线程并发写：每次快照的 revision 都唯一且严格递增，最终状态自洽。"""
+    setup(client, cash=10_000_000, near=0, far=0)
+    store = client.application.extensions["order_store"]
+    seen = []
+    lock = threading.Lock()
+
+    def worker(kind, leg, direction, lots):
+        resp = post(client, "/api/orders", {
+            "kind": kind, "leg": leg, "direction": direction, "lots": lots,
+        })
+        snap = resp.get_json()["snapshot"]
+        with lock:
+            seen.append(snap["revision"])
+        # 服务端锁保证每个响应都是当时的完整自洽账面
+        assert "orders" in snap and "max_margin" in snap
+
+    threads = [
+        threading.Thread(target=worker, args=("single", "near", "buy", 2)),
+        threading.Thread(target=worker, args=("single", "far", "sell", 3)),
+        threading.Thread(target=worker, args=("spread", None, "buy", 1)),
+        threading.Thread(target=worker, args=("single", "near", "sell", 1)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    final = client.get("/api/state").get_json()
+    # 4 次成功挂单 + 1 次重置 => revision 从 1 走到 5
+    assert sorted(seen) == [2, 3, 4, 5]
+    assert final["revision"] == 5
+    assert len([o for o in final["orders"] if o["status"] == "active"]) == 4
+
+    # 快照内部恒自洽：上限保证金不低于当前保证金
+    assert final["max_margin"] >= final["current_margin"]
+    # 最高保证金确实是按当前活动挂单重算的
+    from app import margin
+    active = [o for o in store.state["orders"] if o["status"] == "active"]
+    expected = margin.worst_case(
+        final["near_position"], final["far_position"], active
+    )["max_margin"]
+    assert final["max_margin"] == expected

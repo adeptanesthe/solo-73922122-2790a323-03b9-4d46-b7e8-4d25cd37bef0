@@ -204,6 +204,16 @@ input:focus, select:focus { outline: 2px solid rgba(29, 95, 208, 0.35); border-c
 }
 .trial-head.reject { background: var(--danger-bg); color: var(--danger); }
 .trial-head.accept { background: var(--ok-bg); color: var(--ok); }
+.trial-stale-banner {
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border: 1px solid #ecd9a8;
+  border-radius: 8px;
+  padding: 9px 13px;
+  margin-bottom: 12px;
+  font-weight: 600;
+  font-size: 13px;
+}
 .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; font-size: 13px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
